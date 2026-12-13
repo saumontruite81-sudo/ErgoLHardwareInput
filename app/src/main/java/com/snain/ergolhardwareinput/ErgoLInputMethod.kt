@@ -2,131 +2,73 @@ package com.snain.ergolhardwareinput
 
 import android.inputmethodservice.InputMethodService
 import android.view.KeyEvent
-import java.io.File
-import java.text.SimpleDateFormat
-import java.util.*
+import android.view.inputmethod.EditorInfo
 
+/** Hardware-only IME. No logging, storage, network or text history. */
 class ErgoLInputMethod : InputMethodService() {
-    companion object {
-        const val DEBUG = false
+    private val composer = ErgoLComposer()
+    private val consumedKeys = mutableSetOf<Pair<Int, Int>>()
+
+    override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
+        super.onStartInput(attribute, restarting)
+        composer.reset()
+        consumedKeys.clear()
     }
 
-    private var pendingDeadKey: String? = null
-
-    override fun onCreate() {
-        super.onCreate()
-        if (DEBUG) logToFile("=== IME started ===")
+    override fun onFinishInput() {
+        composer.reset()
+        consumedKeys.clear()
+        super.onFinishInput()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        val isPhysical = event.device?.isVirtual == false
-        if (!isPhysical) return super.onKeyDown(keyCode, event)
+        if (event.device?.isVirtual != false) return super.onKeyDown(keyCode, event)
+        if (KeyEvent.isModifierKey(keyCode)) return super.onKeyDown(keyCode, event)
 
-        if (isPassthrough(keyCode, event)) return super.onKeyDown(keyCode, event)
-
-        val shift = event.metaState and KeyEvent.META_SHIFT_ON != 0
-        val altgr = event.metaState and KeyEvent.META_ALT_ON != 0
-                || event.metaState and KeyEvent.META_ALT_RIGHT_ON != 0
-
-        val inputKey = KeyEvent.keyCodeToString(keyCode)
-            .removePrefix("KEYCODE_")
-            .lowercase()
-
-        val (value, isDead) = ErgoLKeymap.resolve(keyCode, shift, altgr)
-
-        if (value == null) return super.onKeyDown(keyCode, event)
-
-        handleChar(value, isDead, inputKey, shift, altgr)
-        return true
-    }
-
-    private fun handleChar(value: String, isDead: Boolean, inputKey: String, shift: Boolean, altgr: Boolean) {
-        val ic = currentInputConnection ?: return
-        val pending = pendingDeadKey
-        val mods = "shift=$shift  altgr=$altgr"
-
-        if (pending != null) {
-            val combined = ErgoLDeadKeys.combine(pending, value)
-            when {
-                combined == null -> {
-                    val deadChar = deadKeyFallback(pending)
-                    val output = "" //deadChar + value
-                    logToFile("$mods  pending=$pending  input_key=$inputKey  ergol_key=$value  output=$output  new_pending=null")
-                    ic.commitText(output, 1)
-                    pendingDeadKey = null
-                }
-                combined.startsWith("*") -> {
-                    logToFile("$mods  pending=$pending  input_key=$inputKey  ergol_key=$value  output=null  new_pending=$combined")
-                    pendingDeadKey = combined
-                }
-                else -> {
-                    logToFile("$mods  pending=$pending  input_key=$inputKey  ergol_key=$value  output=$combined  new_pending=null")
-                    ic.commitText(combined, 1)
-                    pendingDeadKey = null
-                }
-            }
-        } else {
-            if (isDead) {
-                logToFile("$mods  pending=null  input_key=$inputKey  ergol_key=$value  output=  new_pending=$value")
-                pendingDeadKey = value
-            } else {
-                logToFile("$mods  pending=null  input_key=$inputKey  ergol_key=$value  output=$value  new_pending=null")
-                ic.commitText(value, 1)
-            }
+        val key = event.deviceId to keyCode
+        fun consume(): Boolean {
+            consumedKeys.add(key)
+            return true
         }
-    }
 
-    private fun deadKeyFallback(deadKey: String): String {
-        return when (deadKey) {
-            "**"  -> "'"
-            "*`"  -> "`"
-            "*´"  -> "´"
-            "*^"  -> "^"
-            "*¨"  -> "¨"
-            "*~"  -> "~"
-            "*¯"  -> "¯"
-            "*˘"  -> "˘"
-            "*ˇ"  -> "ˇ"
-            "*˚"  -> "˚"
-            "*˙"  -> "˙"
-            "*¸"  -> "¸"
-            "*,"  -> ","
-            "*˛"  -> "˛"
-            "*/"  -> "/"
-            "*µ"  -> "µ"
-            "*¤"  -> "¤"
-            "*\"" -> "\""
-            else  -> deadKey.removePrefix("*")
+        if (event.isCtrlPressed || event.isMetaPressed || event.isSymPressed ||
+            (event.metaState and KeyEvent.META_ALT_LEFT_ON != 0)) {
+            composer.reset()
+            return super.onKeyDown(keyCode, event)
         }
+
+        if (keyCode == KeyEvent.KEYCODE_DEL && composer.cancel()) return consume()
+
+        val connection = currentInputConnection
+        if (connection == null) {
+            composer.reset()
+            return super.onKeyDown(keyCode, event)
+        }
+
+        val altGr = event.metaState and KeyEvent.META_ALT_RIGHT_ON != 0
+        val base = ErgoLKeymap.resolve(keyCode, false, false).first
+        val alphabetic = base?.singleOrNull()?.isLetter() == true
+        val shift = if (!altGr && alphabetic && event.isCapsLockOn)
+            !event.isShiftPressed else event.isShiftPressed
+        val (value, isDead) = ErgoLKeymap.resolve(keyCode, shift, altGr)
+
+        if (value == null) {
+            composer.reset()
+            return super.onKeyDown(keyCode, event)
+        }
+
+        // Holding a dead key must not cycle through composition states.
+        if (isDead && event.repeatCount > 0) return consume()
+        val output = composer.accept(value, isDead)
+        if (output != null && !connection.commitText(output, 1)) {
+            composer.reset()
+            return consume() // Never leak the untranslated QWERTY key on failure.
+        }
+        return consume()
     }
 
-    private fun isPassthrough(keyCode: Int, event: KeyEvent): Boolean {
-        if (event.metaState and KeyEvent.META_CTRL_ON != 0) return true
-        return keyCode in listOf(
-            KeyEvent.KEYCODE_BACK,
-            KeyEvent.KEYCODE_DEL,
-            KeyEvent.KEYCODE_FORWARD_DEL,
-            KeyEvent.KEYCODE_ENTER,
-            KeyEvent.KEYCODE_TAB,
-            KeyEvent.KEYCODE_DPAD_UP,
-            KeyEvent.KEYCODE_DPAD_DOWN,
-            KeyEvent.KEYCODE_DPAD_LEFT,
-            KeyEvent.KEYCODE_DPAD_RIGHT,
-            KeyEvent.KEYCODE_MOVE_HOME,
-            KeyEvent.KEYCODE_MOVE_END,
-            KeyEvent.KEYCODE_PAGE_UP,
-            KeyEvent.KEYCODE_PAGE_DOWN,
-            KeyEvent.KEYCODE_ESCAPE,
-        )
-    }
-
-    fun logToFile(message: String) {
-        if (!DEBUG) return
-        try {
-            val sdf = SimpleDateFormat("HH:mm:ss.SSS", Locale.getDefault())
-            val timestamp = sdf.format(Date())
-            val file = File(getExternalFilesDir(null), "ergol_log.txt")
-            file.appendText("$timestamp — $message\n")
-        } catch (e: Exception) { /* silent */ }
+    override fun onKeyUp(keyCode: Int, event: KeyEvent): Boolean {
+        if (consumedKeys.remove(event.deviceId to keyCode)) return true
+        return super.onKeyUp(keyCode, event)
     }
 }

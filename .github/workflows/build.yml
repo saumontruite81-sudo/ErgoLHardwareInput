@@ -1,0 +1,101 @@
+name: Build clean APK
+
+on:
+  push:
+    branches: [master, hardening]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@c5195efecf7bdfc987ee8bae7a71cb8b11521c00 # v4.7.1
+        with:
+          distribution: temurin
+          java-version: '17'
+      - name: Install verified Gradle and Android SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --fail --silent --show-error --location --retry 3 https://services.gradle.org/distributions/gradle-8.13-bin.zip -o "$RUNNER_TEMP/gradle.zip"
+          echo "20f1b1176237254a6fc204d8434196fa11a4cfb387567519c61556e8710aed78  $RUNNER_TEMP/gradle.zip" | sha256sum -c -
+          unzip -q "$RUNNER_TEMP/gradle.zip" -d "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/gradle-8.13/bin" >> "$GITHUB_PATH"
+          sdkmanager "platforms;android-36" "build-tools;36.0.0"
+      - name: Test and compile non-debuggable release
+        run: gradle --no-daemon --console=plain :app:testReleaseUnitTest :app:lintRelease :app:assembleRelease
+      - name: Verify manifest and sign APK
+        shell: bash
+        env:
+          SIGNING_KEY_B64: ${{ (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) && github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_B64 || '' }}
+          SIGNING_PASSWORD: ${{ (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v')) && github.event_name != 'pull_request' && secrets.ANDROID_KEYSTORE_PASSWORD || '' }}
+        run: |
+          set -euo pipefail
+          umask 077
+          tools="$ANDROID_HOME/build-tools/36.0.0"
+          apk=app/build/outputs/apk/release/app-release-unsigned.apk
+          mkdir -p dist
+          "$tools/aapt" dump permissions "$apk" > dist/permissions.txt
+          if grep -q 'uses-permission' dist/permissions.txt; then
+            echo "Unexpected application permission"; cat dist/permissions.txt; exit 1
+          fi
+          "$tools/aapt" dump badging "$apk" > dist/badging.txt
+          if grep -q 'application-debuggable' dist/badging.txt; then
+            echo "Refusing to publish debuggable APK"; exit 1
+          fi
+          key="$RUNNER_TEMP/ergol-signing.p12"
+          trap 'rm -f "$key"' EXIT
+          if [[ -n "$SIGNING_KEY_B64" && -n "$SIGNING_PASSWORD" ]]; then
+            printf '%s' "$SIGNING_KEY_B64" | base64 --decode > "$key"
+            printf 'persistent\n' > dist/signing-mode.txt
+            name=ErgoL-clean.apk
+          else
+            if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+              echo "A release tag requires a persistent signing key"; exit 1
+            fi
+            export SIGNING_PASSWORD="$(openssl rand -hex 32)"
+            echo "::add-mask::$SIGNING_PASSWORD"
+            keytool -genkeypair -noprompt -storetype PKCS12 -keystore "$key" -storepass:env SIGNING_PASSWORD -alias ergol -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=ErgoL CI Test"
+            printf 'ephemeral-test-key (reinstall required for next build)\n' > dist/signing-mode.txt
+            name=ErgoL-clean-test.apk
+          fi
+          "$tools/zipalign" -f -P 16 4 "$apk" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" sign --ks "$key" --ks-key-alias ergol --ks-pass env:SIGNING_PASSWORD --key-pass env:SIGNING_PASSWORD --out "dist/$name" "$RUNNER_TEMP/aligned.apk"
+          "$tools/apksigner" verify --verbose --print-certs "dist/$name" > dist/signature.txt
+          "$tools/zipalign" -c -P 16 4 "dist/$name"
+          (cd dist && sha256sum ./*.apk > SHA256SUMS)
+      - name: Upload installable APK and verification reports
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: ErgoL-clean-APK
+          path: dist/
+          if-no-files-found: error
+          retention-days: 90
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      actions: read
+      contents: write
+    steps:
+      - name: Publish signed APK
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" --name ErgoL-clean-APK --dir dist
+          grep -qx persistent dist/signing-mode.txt
+          gh release create "$GITHUB_REF_NAME" dist/ErgoL-clean.apk dist/SHA256SUMS dist/signature.txt dist/permissions.txt --verify-tag --generate-notes
